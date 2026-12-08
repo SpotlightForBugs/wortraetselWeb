@@ -10,6 +10,7 @@ import i18n
 import firebaseDB
 import multiplayer
 import wiktionary
+import word_vault
 
 sentry_sdk.init(
     dsn="https://36685b77d489f469c5f64a85d1839aa3@o4509985277018112.ingest.de.sentry.io/4512480802177104",
@@ -58,6 +59,44 @@ csrf = CSRFProtect(app)
 # Threads, not eventlet: eventlet's monkey-patching does not get along with grpc (Firestore).
 socketio = SocketIO(app, async_mode="threading")
 
+_WORD_CIPHERTEXT_KEY = "word_ciphertext"
+
+
+def _set_word(word):
+    session[_WORD_CIPHERTEXT_KEY] = word_vault.encrypt_word(word, app.secret_key)
+    session.pop("word", None)
+
+
+def _get_word():
+    encrypted = session.get(_WORD_CIPHERTEXT_KEY)
+    if encrypted is not None:
+        return word_vault.decrypt_word(encrypted, app.secret_key)
+    legacy_word = session.pop("word", None)
+    if legacy_word is not None:
+        _set_word(legacy_word)
+    return legacy_word or ""
+
+
+def _has_word():
+    return _WORD_CIPHERTEXT_KEY in session or "word" in session
+
+
+def _result_for_client():
+    result = session.get("result")
+    if not result:
+        return result
+    result = dict(result)
+    encrypted = result.pop("word_ciphertext", None)
+    if encrypted is not None:
+        result["word"] = word_vault.decrypt_word(encrypted, app.secret_key)
+    elif "word" in result:
+        word = result.pop("word")
+        result["word_ciphertext"] = word_vault.encrypt_word(word, app.secret_key)
+        session["result"] = result
+        result["word"] = word
+    return result
+
+
 if not firebase_admin._apps:
     cred = credentials.Certificate("serviceAccountKey.json")
     firebase_admin.initialize_app(cred)
@@ -81,7 +120,7 @@ def _language():
     if session.get("language_chosen"):
         return play_logic.coerce_language(session.get("language"))
     detected = i18n.match_accept_language(request.headers.get("Accept-Language"))
-    idle = "word" not in session or (
+    idle = not _has_word() or (
         not session.get("letters")
         and not session.get("wrong_guesses")
         and not session.get("result")
@@ -89,6 +128,7 @@ def _language():
     if idle:
         if session.get("language") != detected:
             session["language"] = detected
+            session.pop(_WORD_CIPHERTEXT_KEY, None)
             session.pop("word", None)
             session.pop("result", None)
         else:
@@ -108,7 +148,7 @@ def _start_round(language=None):
     if language:
         session["language"] = language
     session.pop("result", None)
-    session["word"] = play_logic.getRandomWord(session["language"])
+    _set_word(play_logic.getRandomWord(session["language"]))
     session["letters"] = []
     session["score"] = 0
     session["wrong_guesses"] = 0
@@ -117,7 +157,7 @@ def _start_round(language=None):
 
 def _ensure_round():
     language = _language()
-    if "word" not in session:
+    if not _has_word():
         _start_round(language)
     elif session.get("language") != language:
         session["language"] = language
@@ -145,14 +185,14 @@ def _settle_round():
     if session.get("result"):
         return
     status = play_logic.round_status(
-        session.get("word"),
+        _get_word(),
         session.get("letters") or [],
         session.get("wrong_guesses") or 0,
     )
     if status == "playing":
         return
     success = status == "won"
-    word = session["word"]
+    word = _get_word()
     language = play_logic.coerce_language(session.get("language"))
     points = play_logic.calculate_points(
         session["wrong_guesses"], word, session["letters"], success, language
@@ -177,7 +217,7 @@ def _settle_round():
             session["register_offer"] = True
     session["result"] = {
         "success": success,
-        "word": word,
+        "word_ciphertext": word_vault.encrypt_word(word, app.secret_key),
         "offer": offer,
         "points": points,
     }
@@ -211,10 +251,10 @@ def _payload(leaderboard=None):
     visible = _visible_score()
     state = i18n.client_state(
         language,
-        session.get("word") or "",
+        _get_word(),
         session.get("letters") or [],
         session.get("wrong_guesses") or 0,
-        result=session.get("result"),
+        result=_result_for_client(),
         pending=session.get("pending_score") or 0,
         dark=dark,
         total=visible,
@@ -353,7 +393,7 @@ def _play_letter(incoming):
         return None
     incoming = (incoming or "").lower()
     before = set(session.get("letters") or [])
-    word = session["word"]
+    word = _get_word()
     language = play_logic.coerce_language(session.get("language"))
     letters, wrong, _status = play_logic.apply_guess(
         word,
@@ -383,7 +423,7 @@ def _play_letter(incoming):
             "streak": parts["streak"],
         }
     if not before and letters:
-        _warm_gloss(session.get("word"), session.get("language"))
+        _warm_gloss(_get_word(), session.get("language"))
     _settle_round()
     return last_guess
 
@@ -411,7 +451,7 @@ def set_language():
         session["language_chosen"] = True
         session["language"] = chosen
         _start_round(chosen)
-    elif "word" not in session:
+    elif not _has_word():
         _ensure_round()
     if _wants_json():
         return jsonify(_payload())

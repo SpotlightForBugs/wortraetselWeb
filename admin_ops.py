@@ -126,7 +126,7 @@ def set_admin_flag(email, admin, actor_email):
 def list_rooms():
     rooms = []
     for snapshot in firebaseDB.getDB().collection("rooms").stream():
-        room = snapshot.to_dict() or {}
+        room = firebaseDB.get_room(snapshot.id) or {}
         rooms.append(
             {
                 "code": snapshot.id,

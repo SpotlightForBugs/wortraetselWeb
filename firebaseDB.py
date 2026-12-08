@@ -1,6 +1,10 @@
+import os
+
 import firebase_admin
 from firebase_admin import credentials
 from firebase_admin import firestore
+
+import word_vault
 
 
 def init():
@@ -322,7 +326,15 @@ def set_word_gloss(language, word, definition, source=None, source_url=None):
 
 def get_room(code):
     snapshot = getDB().collection("rooms").document(code).get()
-    return snapshot.to_dict() if snapshot.exists else None
+    if not snapshot.exists:
+        return None
+    stored = snapshot.to_dict() or {}
+    room = word_vault.decrypt_room_words(stored, os.environ.get("SECRETKEY"))
+    if "word" in stored or (
+        isinstance(stored.get("result"), dict) and "word" in stored["result"]
+    ):
+        room, _ = update_room(code, lambda current: (current, None))
+    return room
 
 
 def delete_room(code):
@@ -340,7 +352,9 @@ def find_player_room(player_id):
     if not player_id:
         return None
     for snapshot in getDB().collection("rooms").stream():
-        room = snapshot.to_dict() or {}
+        room = word_vault.decrypt_room_words(
+            snapshot.to_dict() or {}, os.environ.get("SECRETKEY")
+        )
         if multiplayer.is_member(room, player_id):
             return room
     return None
@@ -401,7 +415,9 @@ def create_room(host_id, host_name, language, account=None, attempts=5):
         code = multiplayer.make_room_code()
         room = multiplayer.new_room(code, host_id, host_name, language, account)
         try:
-            rooms.document(code).create(room)
+            rooms.document(code).create(
+                word_vault.encrypt_room_words(room, os.environ.get("SECRETKEY"))
+            )
         except AlreadyExists:
             continue
         return room
@@ -418,9 +434,14 @@ def update_room(code, change):
         snapshot = ref.get(transaction=transaction)
         if not snapshot.exists:
             return None, "mp_room_missing"
-        room, error = change(snapshot.to_dict())
+        room = word_vault.decrypt_room_words(
+            snapshot.to_dict() or {}, os.environ.get("SECRETKEY")
+        )
+        room, error = change(room)
         if not error:
-            transaction.set(ref, room)
+            transaction.set(
+                ref, word_vault.encrypt_room_words(room, os.environ.get("SECRETKEY"))
+            )
         return room, error
 
     return run(db.transaction())
